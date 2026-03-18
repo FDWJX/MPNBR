@@ -1,0 +1,799 @@
+import logging
+import sys
+import time
+import copy
+from pathlib import Path
+import numpy as np
+import torch
+import torch.nn.functional as F
+from tqdm import tqdm
+from .model import vae_kld, info_nce
+from .data_loader import collate_batch
+from .models.nextbasket_baseline import NextBasketModelBaseline
+from .models.nextbasket_no_dot import NextBasketModelNoDot
+from .models.nextbasket_no_userpref import NextBasketModelNoUserPref
+from .models.nextbasket_no_repeat import NextBasketModelNoRepeat
+from .models.nextbasket_no_pricevae import NextBasketModelNoPriceVAE
+from .models.nextbasket_no_infonce import NextBasketModelNoInfoNCE
+from .models.nextbasket_only_ubi import NextBasketModelOnlyUBI
+from .models.nextbasket_only_itemmeta import NextBasketModelOnlyItemMeta
+from .models.nextbasket_attn_seq import NextBasketModelAttnSeq
+from .models.nextbasket_no_price_all import NextBasketModelNoPriceAll
+from .models.nextbasket_cross_attn import NextBasketModelCrossAttn
+from .models.nextbasket_cross_attn_no_price_all import NextBasketModelCrossAttnNoPriceAll
+from .models.nextbasket_ubi_attn_only import NextBasketModelUBIAttnOnly
+from .models.nextbasket_cross_attn_deep import NextBasketModelCrossAttnDeep
+from .models.nextbasket_cross_attn_deep_vae import NextBasketModelCrossAttnDeepVAE
+from .models.nextbasket_cross_attn_deep_vae_contrastive import NextBasketModelCrossAttnDeepVAEContrastive
+
+def _parse_seq_line(line):
+    uid_str, seq_str = line.strip().split(":", 1)
+    uid = int(uid_str.strip())
+    baskets = []
+    parts = [p.strip() for p in seq_str.strip().split("|") if p.strip()]
+    for p in parts:
+        tokens = p.strip().split()
+        items = []
+        for x in tokens:
+            try:
+                items.append(int(x))
+            except Exception:
+                pass
+        baskets.append(items)
+    return uid, baskets
+
+def _parse_price_line(line):
+    uid_str, seq_str = line.strip().split(":", 1)
+    uid = int(uid_str.strip())
+    baskets = []
+    parts = [p.strip() for p in seq_str.strip().split("|") if p.strip()]
+    for p in parts:
+        vals = [float(x) for x in p.strip().split() if len(x)]
+        baskets.append(vals)
+    return uid, baskets
+
+def supervised_contrastive_loss(features, labels, temperature=0.07, min_overlap=1, user_ids=None, time_idx=None, time_window=None):
+    if features.size(0) <= 1:
+        return torch.tensor(0.0, device=features.device)
+    labels = (labels > 0).float()
+    overlap = torch.matmul(labels, labels.t())
+    mask = (overlap >= float(min_overlap)).float()
+    if user_ids is not None:
+        uid = user_ids.view(-1, 1)
+        same_user = (uid == uid.t()).float()
+        if time_idx is not None and time_window is not None:
+            t = time_idx.view(-1, 1)
+            dt = (t - t.t()).abs()
+            time_mask = (dt <= int(time_window)).float()
+            same_user = same_user * time_mask
+        mask = torch.max(mask, same_user)
+    features = F.normalize(features, dim=1)
+    logits = torch.matmul(features, features.t()) / temperature
+    logits_max = torch.max(logits, dim=1, keepdim=True).values
+    logits = logits - logits_max.detach()
+    self_mask = torch.eye(features.size(0), device=features.device)
+    mask = mask - self_mask
+    exp_logits = torch.exp(logits) * (1.0 - self_mask)
+    log_prob = logits - torch.log(exp_logits.sum(dim=1, keepdim=True) + 1e-12)
+    mask_sum = mask.sum(dim=1)
+    valid = mask_sum > 0
+    if valid.sum() == 0:
+        return torch.tensor(0.0, device=features.device)
+    mean_log_prob_pos = (mask * log_prob).sum(dim=1) / torch.clamp(mask_sum, min=1.0)
+    return (-mean_log_prob_pos[valid]).mean()
+
+def contrastive_loss_with_masks(features, pos_mask, neg_mask, temperature=0.07, eps=1e-8):
+    sim = torch.matmul(features, features.t()) / temperature
+    sim = sim - sim.max(dim=1, keepdim=True).values
+    exp_sim = torch.exp(sim) * neg_mask
+    log_prob = sim - torch.log(exp_sim.sum(dim=1, keepdim=True) + eps)
+    pos_sum = (pos_mask * log_prob).sum(dim=1)
+    pos_cnt = pos_mask.sum(dim=1)
+    loss = -(pos_sum / torch.clamp(pos_cnt, min=1.0)).mean()
+    return loss
+
+def build_pos_neg_masks(targets, user_ids, hist_mask, core_mask, cooccur_k=2, noncore_delta=2):
+    bsz = targets.size(0)
+    targets2 = torch.cat([targets, targets], dim=0)
+    uid2 = torch.cat([user_ids, user_ids], dim=0).view(-1, 1)
+    same_user2 = (uid2 == uid2.t())
+    eye = torch.eye(bsz * 2, dtype=torch.bool, device=targets.device)
+    core_mask = core_mask.view(1, -1).float()
+    core_targets = targets2 * core_mask
+    noncore_targets = targets2 * (1.0 - core_mask)
+    overlap_core = torch.matmul(core_targets, core_targets.t())
+    core_cnt = core_targets.sum(dim=1, keepdim=True)
+    core_equal = (overlap_core == core_cnt) & (overlap_core == core_cnt.t()) & (core_cnt > 0) & (core_cnt.t() > 0)
+    noncore_cnt = noncore_targets.sum(dim=1, keepdim=True)
+    noncore_overlap = torch.matmul(noncore_targets, noncore_targets.t())
+    noncore_diff = noncore_cnt + noncore_cnt.t() - 2.0 * noncore_overlap
+    pos_mask = ((overlap_core >= float(cooccur_k)) & same_user2) | (core_equal & (noncore_diff <= float(noncore_delta)))
+    pos_mask = pos_mask & (~eye)
+    idx = torch.arange(bsz, device=targets.device)
+    pos_mask[idx, idx + bsz] = True
+    pos_mask[idx + bsz, idx] = True
+    hist2 = torch.cat([hist_mask, hist_mask], dim=0)
+    hist_overlap = torch.matmul(hist2, targets2.t())
+    neg_mask = (hist_overlap == 0) & (~eye)
+    neg_mask = neg_mask & (~pos_mask)
+    return pos_mask.float(), neg_mask.float()
+
+def build_core_mask(edge_basket_item_path, num_items, quantile=0.8):
+    counts = np.zeros(num_items, dtype=np.float32)
+    with open(edge_basket_item_path, "r", encoding="utf-8") as f:
+        for idx, line in enumerate(f):
+            if idx == 0:
+                continue
+            parts = line.strip().split(",")
+            if len(parts) < 2:
+                continue
+            it = int(parts[1]) - 1
+            if 0 <= it < num_items:
+                counts[it] += 1.0
+    if num_items == 0:
+        return torch.zeros(0, dtype=torch.bool)
+    if counts.max() <= 0:
+        return torch.zeros(num_items, dtype=torch.bool)
+    thr = np.quantile(counts[counts > 0], quantile) if np.any(counts > 0) else 0.0
+    core = counts >= float(thr)
+    return torch.tensor(core, dtype=torch.bool)
+
+def focal_loss_with_logits(logits, targets, alpha=0.25, gamma=2.0):
+    bce = F.binary_cross_entropy_with_logits(logits, targets, reduction="none")
+    probs = torch.sigmoid(logits)
+    p_t = probs * targets + (1.0 - probs) * (1.0 - targets)
+    alpha_t = alpha * targets + (1.0 - alpha) * (1.0 - targets)
+    loss = alpha_t * (1.0 - p_t).pow(gamma) * bce
+    return loss.mean()
+
+class SegmentDataset:
+    def __init__(self, data_dir, quarter, segment, min_hist=6):
+        self.data_dir = Path(data_dir)
+        self.quarter = quarter
+        self.segment = segment
+        self.min_hist = min_hist
+        self.items_seq_path = self.data_dir / f"items_seq_{quarter}_{segment}.txt"
+        self.prices_seq_path = self.data_dir / f"prices_seq_{quarter}_{segment}.txt"
+        self.edge_user_basket = self.data_dir / f"edge_user_basket_ids_{quarter}_{segment}.txt"
+        self.edge_basket_item = self.data_dir / f"edge_basket_item_ids_{quarter}_{segment}.txt"
+        self.edge_item_pricelevel = self.data_dir / f"edge_item_pricelevel_ids_{quarter}_{segment}.txt"
+        self.edge_item_category = self.data_dir / f"edge_item_category_ids_{quarter}_{segment}.txt"
+        self.users_ids = self.data_dir / "users_ids.txt"
+        self.items_ids = self.data_dir / "items_ids.txt"
+        self.baskets_ids = self.data_dir / "baskets_ids.txt"
+        self.categories_ids = self.data_dir / "categories_ids.txt"
+        self.pricelevels_ids = self.data_dir / "pricelevels_ids.txt"
+        self.user_sequences = {}
+        self.price_sequences = {}
+        self.num_users = max(0, self._count_ids(self.users_ids) - 1)
+        self.num_items = max(0, self._count_ids(self.items_ids) - 1)
+        self.num_baskets = max(0, self._count_ids(self.baskets_ids) - 1)
+        self.num_categories = max(0, self._count_ids(self.categories_ids) - 1)
+        self.num_pricelevels = max(0, self._count_ids(self.pricelevels_ids) - 1)
+        self.num_freqlevels = 0
+        self._load_sequences()
+        self.user_basket_order = {}
+        self._load_user_basket_order()
+
+    def _count_ids(self, path):
+        with open(path, "r", encoding="utf-8") as f:
+            return sum(1 for _ in f)
+
+    def _load_sequences(self):
+        with open(self.items_seq_path, "r", encoding="utf-8") as f:
+            for line in f:
+                uid, baskets = _parse_seq_line(line)
+                self.user_sequences[uid] = baskets
+        with open(self.prices_seq_path, "r", encoding="utf-8") as f:
+            for line in f:
+                uid, baskets = _parse_price_line(line)
+                self.price_sequences[uid] = baskets
+
+    def _load_user_basket_order(self):
+        by_user = {}
+        with open(self.edge_user_basket, "r", encoding="utf-8") as f:
+            for idx, line in enumerate(f):
+                if idx == 0:
+                    continue
+                parts = line.strip().split(",")
+                u = int(parts[0])
+                b = int(parts[1])
+                d = parts[2]
+                by_user.setdefault(u, []).append((d, b))
+        for u, lst in by_user.items():
+            lst.sort(key=lambda x: x[0])
+            self.user_basket_order[u] = [b for _, b in lst]
+
+    def build_graph_ubi(self, allowed_baskets=None):
+        u_off = 0
+        b_off = self.num_users
+        i_off = self.num_users + self.num_baskets
+        n = self.num_users + self.num_baskets + self.num_items
+        rows = []
+        cols = []
+        vals = []
+        with open(self.edge_user_basket, "r", encoding="utf-8") as f:
+            for idx, line in enumerate(f):
+                if idx == 0:
+                    continue
+                parts = line.strip().split(",")
+                u = int(parts[0]) - 1
+                b = int(parts[1]) - 1
+                if allowed_baskets is not None and (b + 1) not in allowed_baskets:
+                    continue
+                rows.append(u_off + u)
+                cols.append(b_off + b)
+                vals.append(1.0)
+                rows.append(b_off + b)
+                cols.append(u_off + u)
+                vals.append(1.0)
+        with open(self.edge_basket_item, "r", encoding="utf-8") as f:
+            for idx, line in enumerate(f):
+                if idx == 0:
+                    continue
+                parts = line.strip().split(",")
+                b = int(parts[0]) - 1
+                it = int(parts[1]) - 1
+                qty = float(parts[2]) if len(parts) > 2 else 1.0
+                if allowed_baskets is not None and (b + 1) not in allowed_baskets:
+                    continue
+                rows.append(b_off + b)
+                cols.append(i_off + it)
+                vals.append(qty)
+                rows.append(i_off + it)
+                cols.append(b_off + b)
+                vals.append(qty)
+        idx = torch.tensor([rows, cols], dtype=torch.int64)
+        v = torch.tensor(vals, dtype=torch.float32)
+        adj = torch.sparse_coo_tensor(idx, v, (n, n))
+        deg = torch.sparse.sum(adj, dim=1).to_dense()
+        deg_inv_sqrt = torch.pow(torch.clamp(deg, min=1.0), -0.5)
+        r = adj.coalesce()
+        rr = r.indices()
+        vv = r.values()
+        vv = vv * deg_inv_sqrt[rr[0]] * deg_inv_sqrt[rr[1]]
+        norm_adj = torch.sparse_coo_tensor(rr, vv, r.size())
+        return norm_adj, n
+
+    def build_graph_itemmeta(self, allowed_baskets=None, include_pricelevel=True):
+        counts = {}
+        date_map = {}
+        latest = None
+        from datetime import datetime
+        with open(self.edge_user_basket, "r", encoding="utf-8") as f:
+            for idx, line in enumerate(f):
+                if idx == 0:
+                    continue
+                parts = line.strip().split(",")
+                b_id = int(parts[1])
+                d = parts[2]
+                date_map[b_id] = d
+                try:
+                    dt = datetime.strptime(d, "%Y-%m-%d")
+                    latest = dt if latest is None or dt > latest else latest
+                except Exception:
+                    pass
+        with open(self.edge_basket_item, "r", encoding="utf-8") as f:
+            for idx, line in enumerate(f):
+                if idx == 0:
+                    continue
+                parts = line.strip().split(",")
+                b = int(parts[0])
+                it = int(parts[1]) - 1
+                if allowed_baskets is not None and b not in allowed_baskets:
+                    continue
+                w = 1.0
+                if b in date_map and latest is not None:
+                    try:
+                        dt = datetime.strptime(date_map[b], "%Y-%m-%d")
+                        diff = (latest - dt).days
+                        w = pow(0.5, diff / 30.0)
+                    except Exception:
+                        w = 1.0
+                counts[it] = counts.get(it, 0.0) + float(w)
+        arr = np.zeros(self.num_items, dtype=np.float32)
+        for k, v in counts.items():
+            if 0 <= k < self.num_items:
+                arr[k] = v
+        if self.num_items > 0:
+            qs = np.quantile(arr, q=np.linspace(0, 1, 11))
+        else:
+            qs = np.zeros(11, dtype=np.float32)
+        freq_bins = np.digitize(arr, qs[1:-1], right=False)
+        num_freqlevels = 10
+        self.num_freqlevels = num_freqlevels
+        i_off = 0
+        p_off = self.num_items
+        c_off = self.num_items + self.num_pricelevels
+        f_off = self.num_items + self.num_pricelevels + self.num_categories
+        n = self.num_items + self.num_pricelevels + self.num_categories + num_freqlevels
+        rows = []
+        cols = []
+        if include_pricelevel:
+            with open(self.edge_item_pricelevel, "r", encoding="utf-8") as f:
+                for idx, line in enumerate(f):
+                    if idx == 0:
+                        continue
+                    parts = line.strip().split(",")
+                    it = int(parts[0]) - 1
+                    pl = int(parts[1]) - 1
+                    rows.append(i_off + it)
+                    cols.append(p_off + pl)
+                    rows.append(p_off + pl)
+                    cols.append(i_off + it)
+        with open(self.edge_item_category, "r", encoding="utf-8") as f:
+            for idx, line in enumerate(f):
+                if idx == 0:
+                    continue
+                parts = line.strip().split(",")
+                it = int(parts[0]) - 1
+                cg = int(parts[1]) - 1
+                rows.append(i_off + it)
+                cols.append(c_off + cg)
+                rows.append(c_off + cg)
+                cols.append(i_off + it)
+        for it in range(self.num_items):
+            fb = int(freq_bins[it]) if it < len(freq_bins) else 0
+            rows.append(i_off + it)
+            cols.append(f_off + fb)
+            rows.append(f_off + fb)
+            cols.append(i_off + it)
+        vals = torch.ones(len(rows), dtype=torch.float32)
+        idx = torch.tensor([rows, cols], dtype=torch.int64)
+        adj = torch.sparse_coo_tensor(idx, vals, (n, n))
+        deg = torch.sparse.sum(adj, dim=1).to_dense()
+        deg_inv_sqrt = torch.pow(torch.clamp(deg, min=1.0), -0.5)
+        r = adj.coalesce()
+        rr = r.indices()
+        vv = r.values()
+        vv = vv * deg_inv_sqrt[rr[0]] * deg_inv_sqrt[rr[1]]
+        norm_adj = torch.sparse_coo_tensor(rr, vv, r.size())
+        return norm_adj, n, i_off, self.num_freqlevels
+
+    def get_segment_samples(self):
+        samples = []
+        hist_set = set()
+        for uid, baskets in self.user_sequences.items():
+            prices = self.price_sequences.get(uid, [])
+            m = min(len(baskets), len(prices))
+            if uid not in self.user_basket_order:
+                continue
+            order = self.user_basket_order[uid]
+            if len(order) < m:
+                m = min(m, len(order))
+            for t in range(1, m):
+                sample = {
+                    "user_id": uid,
+                    "hist_baskets": baskets[:t],
+                    "hist_prices": prices[:t],
+                    "target_items": baskets[t],
+                    "target_basket_id": order[t],
+                    "time_idx": t
+                }
+                samples.append(sample)
+                for hb in order[:t]:
+                    hist_set.add(hb)
+        return samples, hist_set
+
+def metrics_at_k_paper(logits, targets, ks):
+    res = {}
+    probs = torch.sigmoid(logits)
+    bsz, V = probs.shape
+    for k in ks:
+        topk = torch.topk(probs, k=k, dim=1).indices
+        hr_num = 0.0
+        hr_den = 0.0
+        prec_sum = 0.0
+        rec_sum = 0.0
+        valid = 0
+        ndcg_sum = 0.0
+        for i in range(bsz):
+            tg = targets[i].nonzero().squeeze(-1)
+            tk = topk[i]
+            tg_list = tg.tolist()
+            tk_list = tk.tolist()
+            inter = set(tg_list).intersection(set(tk_list))
+            hit_cnt = float(len(inter))
+            hr_num += hit_cnt
+            hr_den += float(max(0, len(tg_list)))
+            if len(tg_list) > 0:
+                valid += 1
+                prec_sum += hit_cnt / float(k)
+                rec_sum += hit_cnt / float(len(tg_list))
+                dcg = 0.0
+                for j, idx in enumerate(tk_list):
+                    if idx in inter:
+                        dcg += 1.0 / math.log2(j + 2)
+                idcg = sum([1.0 / math.log2(j + 2) for j in range(min(k, len(tg_list)))])
+                ndcg_sum += (dcg / idcg) if idcg > 0 else 0.0
+        res[f"hr@{k}"] = (hr_num / hr_den) if hr_den > 0 else 0.0
+        res[f"precision@{k}"] = (prec_sum / valid) if valid > 0 else 0.0
+        res[f"recall@{k}"] = (rec_sum / valid) if valid > 0 else 0.0
+        res[f"ndcg@{k}"] = (ndcg_sum / valid) if valid > 0 else 0.0
+        p = res[f"precision@{k}"]
+        r = res[f"recall@{k}"]
+        res[f"f1@{k}"] = (2 * p * r / (p + r)) if (p + r) > 0 else 0.0
+    flat_auc = 0.0
+    for i in range(bsz):
+        flat_auc += auc_score(probs[i], targets[i])
+    res["auc"] = flat_auc / bsz
+    return res
+
+import math
+
+def auc_score(scores, labels):
+    s = scores.detach().cpu().numpy()
+    y = labels.detach().cpu().numpy()
+    pos = s[y == 1]
+    neg = s[y == 0]
+    if len(pos) == 0 or len(neg) == 0:
+        return 0.0
+    import numpy as np
+    r = np.argsort(np.concatenate([pos, neg]))
+    ranks = np.empty_like(r)
+    ranks[r] = np.arange(r.size)
+    rp = ranks[: len(pos)]
+    auc = (rp.sum() - len(pos) * (len(pos) - 1) / 2) / (len(pos) * len(neg))
+    return float(auc)
+
+def _eval_full(model, adj1, adj2, samples, num_items, device, ks):
+    totals = {}
+    count = 0
+    for i in range(0, len(samples), 256):
+        batch_s = samples[i:i+256]
+        if not batch_s:
+            continue
+        batch = collate_batch(batch_s, num_items)
+        for k in batch:
+            batch[k] = batch[k].to(device)
+        logits, item_emb, mu, logvar, recon, _ = model(adj1, adj2, batch)
+        m = metrics_at_k_paper(logits, batch["targets"], ks)
+        bsz = len(batch_s)
+        for k in m:
+            totals[k] = totals.get(k, 0.0) + m[k] * bsz
+        count += bsz
+    for k in totals:
+        totals[k] = totals[k] / max(1, count)
+    return totals
+
+def train_quarter_segment(data_dir, quarter, device, limit_samples=None, epochs=3, model_name="baseline",
+                          alpha_kld=0.1, beta_recon=1.0, gamma_nce=0.01, test_every=0, test_on_best=False, early_stop_patience=2,
+                          batch_size=32, lr=1e-3, merge_train_into_test=False, kl_warmup_epochs=0, nce_warmup_epochs=0,
+                          final_on_best=True):
+    seed = 42
+    import random
+    random.seed(seed)
+    import numpy as np
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+    try:
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
+    except Exception:
+        pass
+    ds_tr = SegmentDataset(data_dir, quarter, "train")
+    ds_va = SegmentDataset(data_dir, quarter, "val")
+    ds_te = SegmentDataset(data_dir, quarter, "test")
+    train_s, train_hist = ds_tr.get_segment_samples()
+    val_s, val_hist = ds_va.get_segment_samples()
+    test_s, test_hist = ds_te.get_segment_samples()
+    logs_dir = Path("logs")
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    ts = time.strftime("%Y%m%d_%H%M%S")
+    file_handler = logging.FileHandler(str(logs_dir / f"train_{quarter}_{model_name}_v2_{ts}.log"))
+    file_handler.setLevel(logging.INFO)
+    file_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    include_pricelevel = (model_name not in {"no_price_all", "cross_attn_no_price_all", "ubi_attn_only"})
+    adj1_tr, _ = ds_tr.build_graph_ubi(allowed_baskets=train_hist)
+    adj1_va, _ = ds_va.build_graph_ubi(allowed_baskets=val_hist)
+    te_allowed = test_hist if not merge_train_into_test else (set(test_hist) | set(train_hist))
+    adj1_te, _ = ds_te.build_graph_ubi(allowed_baskets=te_allowed)
+    adj2_tr, _, _, num_freq = ds_tr.build_graph_itemmeta(allowed_baskets=train_hist, include_pricelevel=include_pricelevel)
+    adj2_va, _, _, _ = ds_va.build_graph_itemmeta(allowed_baskets=val_hist, include_pricelevel=include_pricelevel)
+    adj2_te, _, _, _ = ds_te.build_graph_itemmeta(allowed_baskets=te_allowed, include_pricelevel=include_pricelevel)
+    adj1_tr = adj1_tr.to(device)
+    adj1_va = adj1_va.to(device)
+    adj1_te = adj1_te.to(device)
+    adj2_tr = adj2_tr.to(device)
+    adj2_va = adj2_va.to(device)
+    adj2_te = adj2_te.to(device)
+    model_map = {
+        "baseline": NextBasketModelBaseline,
+        "no_dot": NextBasketModelNoDot,
+        "no_userpref": NextBasketModelNoUserPref,
+        "no_repeat": NextBasketModelNoRepeat,
+        "no_pricevae": NextBasketModelNoPriceVAE,
+        "no_price_all": NextBasketModelNoPriceAll,
+        "no_infonce": NextBasketModelNoInfoNCE,
+        "only_ubi": NextBasketModelOnlyUBI,
+        "only_itemmeta": NextBasketModelOnlyItemMeta,
+        "attn_seq": NextBasketModelAttnSeq,
+        "cross_attn": NextBasketModelCrossAttn,
+        "cross_attn_no_price_all": NextBasketModelCrossAttnNoPriceAll,
+        "ubi_attn_only": NextBasketModelUBIAttnOnly,
+        "cross_attn_deep": NextBasketModelCrossAttnDeep,
+        "cross_attn_deep_vae": NextBasketModelCrossAttnDeepVAE,
+        "cross_attn_deep_vae_contrastive": NextBasketModelCrossAttnDeepVAEContrastive,
+    }
+    ModelCls = model_map.get(model_name, NextBasketModelBaseline)
+    model = ModelCls((ds_tr.num_users, ds_tr.num_baskets, ds_tr.num_items, ds_tr.num_categories, ds_tr.num_pricelevels, num_freq)).to(device)
+    logger = logging.getLogger(f"train_{quarter}_{model_name}_v2")
+    logger.setLevel(logging.INFO)
+    logger.addHandler(file_handler)
+    logger.info(f"model={model_name} alpha_kld={alpha_kld} beta_recon={beta_recon} gamma_nce={gamma_nce}")
+    logger.info(f"test_every={test_every} test_on_best={test_on_best} early_stop_patience={early_stop_patience} batch_size={batch_size} lr={lr} merge_train_into_test={merge_train_into_test} kl_warmup_epochs={kl_warmup_epochs} nce_warmup_epochs={nce_warmup_epochs} final_on_best={final_on_best}")
+    logger.info(f"data_dims: users={ds_tr.num_users} baskets={ds_tr.num_baskets} items={ds_tr.num_items} categories={ds_tr.num_categories} pricelevels={ds_tr.num_pricelevels} freqlevels={num_freq} include_pricelevel={include_pricelevel}")
+    logger.info(f"segment sizes: train={len(train_s)} val={len(val_s)} test={len(test_s)}")
+    pop_vec = torch.zeros(ds_tr.num_items, dtype=torch.float32, device=device)
+    opt = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=1e-4)
+    sched = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, mode="max", factor=0.5, patience=1, verbose=False)
+    ks = [5, 10, 15, 20, 25, 30]
+    if isinstance(limit_samples, int) and limit_samples is not None and limit_samples > 0:
+        train_s = train_s[:min(limit_samples, len(train_s))]
+        val_lim = max(1, min(len(val_s), max(1, limit_samples // 10)))
+        test_lim = max(1, min(len(test_s), max(1, limit_samples // 10)))
+        val_s = val_s[:val_lim]
+        test_s = test_s[:test_lim]
+        logger.info(f"segment sizes (after limit): train={len(train_s)} val={len(val_s)} test={len(test_s)}")
+    best_val = -1.0
+    best_state = None
+    best_epoch = 0
+    lam_alpha = 1e-4
+    import random
+    total_steps = max(1, ((len(train_s) + batch_size - 1) // batch_size) * max(1, epochs))
+    warmup_steps = max(1, int(0.1 * total_steps))
+    repeat_on_step = int(0.3 * total_steps)
+    cooccur_k = 2
+    noncore_delta = 2
+    core_mask = build_core_mask(ds_tr.edge_basket_item, ds_tr.num_items, quantile=0.8).to(device)
+    global_step = 0
+    for epoch in range(1, epochs + 1):
+        random.shuffle(train_s)
+        total_loss = 0.0
+        accum_bce = 0.0
+        accum_kld_p = 0.0
+        accum_kld_b = 0.0
+        accum_mse_b = 0.0
+        accum_mse_p = 0.0
+        accum_nce = 0.0
+        num_batches = 0
+        for i in tqdm(range(0, len(train_s), batch_size), desc=f"Train {quarter} v2 epoch {epoch}"):
+            batch_s = train_s[i:i+batch_size]
+            if not batch_s:
+                continue
+            batch = collate_batch(batch_s, ds_tr.num_items)
+            for k in batch:
+                batch[k] = batch[k].to(device)
+            model.repeat_scale = 1.0 if global_step >= repeat_on_step else 0.0
+            logits, item_emb, mu, logvar, recon, seq_rep = model(adj1_tr, adj2_tr, batch)
+            logits = logits + pop_vec.unsqueeze(0)
+            bce = focal_loss_with_logits(logits, batch["targets"], alpha=0.7, gamma=1.0)
+            kld = vae_kld(mu, logvar)
+            kld_b = torch.tensor(0.0, device=device)
+            recon_mse_b = torch.tensor(0.0, device=device)
+            if hasattr(model, "basket_mu") and hasattr(model, "basket_logvar") and hasattr(model, "basket_recon") and hasattr(model, "basket_target"):
+                kld_b = vae_kld(model.basket_mu, model.basket_logvar)
+                recon_mse_b = F.mse_loss(model.basket_recon, model.basket_target)
+            recon_mse = 0.0
+            if getattr(model, "use_pricevae", False):
+                if hasattr(model, "price_recon_vec") and hasattr(model, "price_target_vec"):
+                    recon_mse = F.mse_loss(model.price_recon_vec, model.price_target_vec)
+                else:
+                    seq_len = model.price_vae.seq_len
+                    price_seq = batch["price_seq"]
+                    if price_seq.size(1) >= seq_len:
+                        price_target = price_seq[:, -seq_len:]
+                    else:
+                        pad = torch.zeros((price_seq.size(0), seq_len - price_seq.size(1)), device=price_seq.device)
+                        price_target = torch.cat([pad, price_seq], dim=1)
+                    x = torch.log1p(torch.clamp(price_target, min=0.0))
+                    q1 = torch.quantile(x, 0.25, dim=1, keepdim=True)
+                    q3 = torch.quantile(x, 0.75, dim=1, keepdim=True)
+                    iqr = q3 - q1
+                    med = torch.median(x, dim=1, keepdim=True).values
+                    x = torch.clamp(x, q1 - 1.5 * iqr, q3 + 1.5 * iqr)
+                    x = (x - med) / torch.clamp(iqr, min=1e-6)
+                    recon_mse = F.mse_loss(recon, x)
+            nce = torch.tensor(0.0, device=device)
+            if not getattr(model, "disable_infonce", False):
+                if getattr(model, "contrastive_view1", None) is not None and getattr(model, "contrastive_view2", None) is not None:
+                    feats = torch.cat([model.contrastive_view1, model.contrastive_view2], dim=0)
+                    hist_mask = (batch["item_masks"].sum(dim=1) > 0).float()
+                    pos_mask, neg_mask = build_pos_neg_masks(
+                        batch["targets"], batch["user_ids"], hist_mask, core_mask,
+                        cooccur_k=cooccur_k, noncore_delta=noncore_delta
+                    )
+                    nce = contrastive_loss_with_masks(feats, pos_mask, neg_mask)
+                else:
+                    nce = supervised_contrastive_loss(
+                        model.contrastive_repr if hasattr(model, "contrastive_repr") else seq_rep,
+                        batch["targets"],
+                        user_ids=batch["user_ids"]
+                    )
+            beta_eff = alpha_kld * min(1.0, float(global_step + 1) / float(warmup_steps))
+            gamma_eff = gamma_nce if nce_warmup_epochs <= 0 else gamma_nce * min(1.0, float(epoch) / float(max(1, nce_warmup_epochs)))
+            loss = bce + beta_eff * (kld + kld_b) + gamma_eff * nce + beta_recon * ((recon_mse if isinstance(recon_mse, torch.Tensor) else torch.tensor(0.0, device=device)) + recon_mse_b)
+            if hasattr(model, "alpha_reg"):
+                loss = loss + 0.0 * model.alpha_reg
+            opt.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            opt.step()
+            global_step += 1
+            total_loss += float(loss.item())
+            accum_bce += float(bce.item())
+            accum_kld_p += float(kld.item())
+            accum_kld_b += float(kld_b.item())
+            accum_mse_b += float(recon_mse_b.item())
+            accum_mse_p += float(recon_mse.item()) if isinstance(recon_mse, torch.Tensor) else 0.0
+            accum_nce += float(nce.item()) if isinstance(nce, torch.Tensor) else float(nce)
+            num_batches += 1
+        if num_batches > 0:
+            logger.info(f"epoch {epoch} train_loss_avg={total_loss/num_batches:.4f} bce_avg={accum_bce/num_batches:.4f} kld_p_avg={accum_kld_p/num_batches:.4f} kld_b_avg={accum_kld_b/num_batches:.4f} mse_b_avg={accum_mse_b/num_batches:.4f} mse_p_avg={accum_mse_p/num_batches:.4f} nce_avg={accum_nce/num_batches:.4f}")
+        m = _eval_full(model, adj1_va, adj2_va, val_s, ds_tr.num_items, device, ks)
+        logger.info(f"val_metrics: {m}")
+        cur = m.get("recall@20", 0.0)
+        sched.step(cur)
+        if cur > best_val:
+            best_val = cur
+            best_state = copy.deepcopy(model.state_dict())
+            best_epoch = epoch
+            if test_on_best:
+                m_te_best = _eval_full(model, adj1_te, adj2_te, test_s, ds_tr.num_items, device, ks)
+                logger.info(f"test_metrics_on_best_epoch={epoch}: {m_te_best}")
+        else:
+            if isinstance(early_stop_patience, int) and early_stop_patience > 0:
+                if epoch - best_epoch >= early_stop_patience:
+                    break
+        if isinstance(test_every, int) and test_every is not None and test_every > 0 and (epoch % test_every == 0):
+            m_te = _eval_full(model, adj1_te, adj2_te, test_s, ds_tr.num_items, device, ks)
+            logger.info(f"test_metrics_epoch_{epoch}: {m_te}")
+    if final_on_best and best_state is not None:
+        model.load_state_dict(best_state)
+    res = _eval_full(model, adj1_te, adj2_te, test_s, ds_tr.num_items, device, ks)
+    logger.info(f"best_epoch={best_epoch} best_val_recall@20={best_val:.4f}")
+    logger.info(f"test_metrics: {res}")
+    try:
+        import csv
+        summ_path = Path("logs") / f"ablation_{quarter}_summary_v2.csv"
+        header = [
+            "model", "best_epoch",
+            "precision@5", "recall@5", "hr@5", "ndcg@5", "f1@5",
+            "precision@10", "recall@10", "hr@10", "ndcg@10", "f1@10",
+            "precision@15", "recall@15", "hr@15", "ndcg@15", "f1@15",
+            "precision@20", "recall@20", "hr@20", "ndcg@20", "f1@20",
+            "precision@25", "recall@25", "hr@25", "ndcg@25", "f1@25",
+            "precision@30", "recall@30", "hr@30", "ndcg@30", "f1@30",
+            "auc"
+        ]
+        row = [
+            model_name, best_epoch,
+            res.get("precision@5", 0.0), res.get("recall@5", 0.0), res.get("hr@5", 0.0), res.get("ndcg@5", 0.0), res.get("f1@5", 0.0),
+            res.get("precision@10", 0.0), res.get("recall@10", 0.0), res.get("hr@10", 0.0), res.get("ndcg@10", 0.0), res.get("f1@10", 0.0),
+            res.get("precision@15", 0.0), res.get("recall@15", 0.0), res.get("hr@15", 0.0), res.get("ndcg@15", 0.0), res.get("f1@15", 0.0),
+            res.get("precision@20", 0.0), res.get("recall@20", 0.0), res.get("hr@20", 0.0), res.get("ndcg@20", 0.0), res.get("f1@20", 0.0),
+            res.get("precision@25", 0.0), res.get("recall@25", 0.0), res.get("hr@25", 0.0), res.get("ndcg@25", 0.0), res.get("f1@25", 0.0),
+            res.get("precision@30", 0.0), res.get("recall@30", 0.0), res.get("hr@30", 0.0), res.get("ndcg@30", 0.0), res.get("f1@30", 0.0),
+            res.get("auc", 0.0)
+        ]
+        write_header = not summ_path.exists()
+        with open(summ_path, "a", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            if write_header:
+                w.writerow(header)
+            w.writerow(row)
+    except Exception:
+        logger.exception("write summary failed")
+    return res
+
+def main():
+    data_dir = str(Path("data/processed/graph_rec_ids").resolve())
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    quarters = []
+    model_name = "baseline"
+    epochs = 3
+    limit = None
+    alpha_kld = 0.1
+    beta_recon = 1.0
+    gamma_nce = 0.01
+    test_every = 0
+    test_on_best = False
+    final_on_best = True
+    early_stop_patience = 2
+    batch_size = 32
+    lr = 1e-3
+    merge_train_into_test = False
+    kl_warmup_epochs = 0
+    nce_warmup_epochs = 0
+    for arg in sys.argv[1:]:
+        if arg.startswith("--model="):
+            model_name = arg.split("=", 1)[1]
+        elif arg.startswith("--epochs="):
+            try:
+                epochs = int(arg.split("=", 1)[1])
+            except Exception:
+                pass
+        elif arg.startswith("--limit="):
+            try:
+                limit = int(arg.split("=", 1)[1])
+            except Exception:
+                pass
+        elif arg.startswith("--alpha_kld="):
+            try:
+                alpha_kld = float(arg.split("=", 1)[1])
+            except Exception:
+                pass
+        elif arg.startswith("--beta_recon="):
+            try:
+                beta_recon = float(arg.split("=", 1)[1])
+            except Exception:
+                pass
+        elif arg.startswith("--gamma_nce="):
+            try:
+                gamma_nce = float(arg.split("=", 1)[1])
+            except Exception:
+                pass
+        elif arg.startswith("--test_every="):
+            try:
+                test_every = int(arg.split("=", 1)[1])
+            except Exception:
+                pass
+        elif arg == "--test_on_best":
+            test_on_best = True
+        elif arg.startswith("--final_on_best="):
+            try:
+                final_on_best = bool(int(arg.split("=", 1)[1]))
+            except Exception:
+                pass
+        elif arg.startswith("--early_stop_patience="):
+            try:
+                early_stop_patience = int(arg.split("=", 1)[1])
+            except Exception:
+                pass
+        elif arg.startswith("--batch_size="):
+            try:
+                batch_size = int(arg.split("=", 1)[1])
+            except Exception:
+                pass
+        elif arg.startswith("--lr="):
+            try:
+                lr = float(arg.split("=", 1)[1])
+            except Exception:
+                pass
+        elif arg == "--merge_train_into_test":
+            merge_train_into_test = True
+        elif arg.startswith("--kl_warmup_epochs="):
+            try:
+                kl_warmup_epochs = int(arg.split("=", 1)[1])
+            except Exception:
+                pass
+        elif arg.startswith("--nce_warmup_epochs="):
+            try:
+                nce_warmup_epochs = int(arg.split("=", 1)[1])
+            except Exception:
+                pass
+        elif arg.startswith("--test_every="):
+            try:
+                test_every = int(arg.split("=", 1)[1])
+            except Exception:
+                pass
+        else:
+            quarters.append(arg)
+    if not quarters:
+        quarters = ["2022Q4"]
+    results = {}
+    for q in quarters:
+        res = train_quarter_segment(data_dir, q, device, limit_samples=limit, epochs=epochs, model_name=model_name,
+                                    alpha_kld=alpha_kld, beta_recon=beta_recon, gamma_nce=gamma_nce,
+                                    test_every=test_every, test_on_best=test_on_best, early_stop_patience=early_stop_patience,
+                                    batch_size=batch_size, lr=lr, merge_train_into_test=merge_train_into_test,
+                                    kl_warmup_epochs=kl_warmup_epochs, nce_warmup_epochs=nce_warmup_epochs,
+                                    final_on_best=final_on_best)
+        results[q] = res
+    print(results)
+
+if __name__ == "__main__":
+    main()
